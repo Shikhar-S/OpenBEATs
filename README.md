@@ -26,8 +26,6 @@ uv tool install openbeats     # or: pipx install openbeats
 
 ### From the command line
 
-Handy for a quick look:
-
 ```bash
 openbeats-infer --checkpoint espnet/OpenBEATS-Large-i2-as20k \
     --audio audio.wav --out embeddings.npz
@@ -45,24 +43,17 @@ classifier. Other options: `--device cuda`, `--max-layer N`, and
 from openbeats.inference.model import OpenBeats
 from openbeats.data.audio import load_audio
 
-# load model
 model = OpenBeats.from_pretrained("espnet/OpenBEATS-Large-i2-as20k", device="cuda")
+out = model.encode_file("audio.wav")    # any sample rate; chunk_seconds=10 for long audio
 
-# from a file with any sample rate
-out = model.encode_file("audio.wav")              # pass chunk_seconds=10 for long audio
-
-# or load the waveform in 16khz monoaural array with values in [-1,1]
-wav, sr = load_audio("audio.wav")
-# and pass it
+wav, sr = load_audio("audio.wav")       # or a 16 kHz mono float array
 out = model.encode(wav, sr)
-
-print(out["patch_embeddings"].shape)               # (num_patches, 1024)
+print(out["patch_embeddings"].shape)    # (num_patches, 1024)
 ```
 
 ### Batch inference
 
-Score a whole manifest at once — writes `predictions.parquet` (+ `predict.json`)
-under `--out`; needs the `tokenize` extra for pyarrow:
+Writes `predictions.parquet` under `--out` (needs the `tokenize` extra):
 
 ```bash
 openbeats-batch-infer --checkpoint openbeats_cls.pt \
@@ -105,20 +96,36 @@ openbeats-convert --train_ckpt exp/openbeats_large --out openbeats_large_pretrai
 openbeats-infer --checkpoint openbeats_large_pretrained.pt --audio audio.wav
 ```
 
-The masked-acoustic-modeling encoder/predictor and the acoustic tokenizer are
-vendored byte-for-byte from ESPnet (so pretrained encoders match the published
-ones); the dataset, DeepSpeed loop, and CLIs are a small fresh layer.
+### Tokenizer iterations
+
+BEATs alternates between the encoder and the acoustic tokenizer. Iteration 0 uses the
+random tokenizer above; each later iteration distills a tokenizer from the previous
+encoder, re-tokenizes the corpus, and pretrains the next encoder on the new codes:
+
+```bash
+# train tokenizer k from a frozen encoder k-1 (codes in the token dataset are ignored)
+torchrun --standalone --nproc_per_node=8 -m openbeats.tokenization \
+    --config conf/tokenizer_large.yaml \
+    --deepspeed_config conf/ds_openbeats_base.json \
+    --train_data data/tokens_train --output_dir exp/tokenizer_iter1 \
+    -O tokenizer_conf.teacher_ckpt=openbeats_large_pretrained.pt
+openbeats-convert --train_ckpt exp/tokenizer_iter1 --out tokenizer_iter1.pt
+
+# re-tokenize with it, then run stage B on data/tokens_iter1_train
+openbeats-tokenize --tokenizer tokenizer_iter1.pt --config conf/tokenizer_large.yaml \
+    --manifest corpus.jsonl --out data/tokens_iter1_train
+```
 
 ## Fine-tuning (optional)
 
-Fine-tune an encoder for classification — multi-class or multi-label, full
-fine-tuning or a frozen-encoder linear probe — reusing the `train` extra and loop.
+Multi-class or multi-label classification, full fine-tuning or a frozen-encoder
+linear probe (`finetune_conf.freeze_encoder`). The run config sets
+`finetune_conf.init_ckpt`, `data_conf.label_list` and `model_conf.classification_type`.
 
 ```bash
 # A. fine-tune on a labeled manifest ({"id","audio","label"} + a labels.txt)
 openbeats-finetune \
-    --config conf/finetune.yaml \
-    --deepspeed_config conf/ds_finetune.json \
+    --config finetune.yaml --deepspeed_config ds_finetune.json \
     --train_data train.jsonl --valid_data valid.jsonl \
     --output_dir exp/cls
 
@@ -137,10 +144,7 @@ If you use OpenBEATs, please cite:
   booktitle={2025 IEEE Workshop on Applications of Signal Processing to Audio and Acoustics (WASPAA)},
   title={OpenBEATs: A Fully Open-Source General-Purpose Audio Encoder},
   year={2025},
-  volume={},
-  number={},
   pages={1-5},
-  keywords={Training;Representation learning;Codes;Conferences;Pipelines;Signal processing;Cognition;Robustness;Reproducibility of results;Question answering (information retrieval)},
   doi={10.1109/WASPAA66052.2025.11230965}}
 ```
 

@@ -12,7 +12,7 @@ from openbeats import train as trainer
 from openbeats.finetuning import engine as ft_engine
 from openbeats.inference.model import OpenBeats
 from openbeats.train import PlainEngine
-from openbeats.utils.convert import convert_cls
+from openbeats.utils.convert import convert
 
 SR = 16000
 TINY = {
@@ -34,24 +34,20 @@ def _write_corpus(path, manifest):
             sf.write(str(wav), (0.1 * np.sin(2 * np.pi * freq * t)).astype(np.float32), SR)
             f.write(json.dumps({"id": f"c{i}", "audio": str(wav), "label": lab}) + "\n")
 
-def test_finetune_cfg_merges_init_ckpt_arch(tmp_path):
-    # The FT config carries only overrides; the architecture must come from init_ckpt,
-    # else inference rebuilds the encoder from BEATs defaults and the weights are useless.
+def test_init_beats_config_merges_init_ckpt_arch(tmp_path):
+    # The FT config carries only overrides; the architecture must come from init_ckpt.
     import torch
-
-    from openbeats.utils.convert import _finetune_cfg
 
     init = tmp_path / "pretrained.pt"
     torch.save({"model": {}, "cfg": {**TINY, "deep_norm": True}}, init)
     config = {
-        "encoder_conf": {"beats_config": {"dropout": 0.3}, "fbank_mean": 1.0, "fbank_std": 2.0},
+        "encoder_conf": {"beats_config": {"dropout": 0.3}},
         "finetune_conf": {"init_ckpt": str(init)},
     }
-    cfg = _finetune_cfg(config)
+    cfg, _ = ft_engine.init_beats_config(config)
     assert cfg["encoder_layers"] == TINY["encoder_layers"]  # architecture from init_ckpt
     assert cfg["deep_norm"] is True
     assert cfg["dropout"] == 0.3                            # FT override wins
-    assert cfg["fbank_mean"] == 1.0 and cfg["fbank_std"] == 2.0
 
 def test_finetune_convert_infer(tmp_path):
     manifest = tmp_path / "train.jsonl"
@@ -91,7 +87,7 @@ def test_finetune_convert_infer(tmp_path):
     assert json.loads((exp / "best.json").read_text())["metric"] == "acc"
 
     out = tmp_path / "openbeats_cls.pt"
-    convert_cls([str(exp / "best")], None, str(out))  # config auto-resolved from parent
+    convert([str(exp / "best")], None, str(out), classifier=True)
     assert out.is_file()
 
     # ---- inference: the fine-tuned checkpoint loads with head + labels ----

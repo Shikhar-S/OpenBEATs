@@ -1,14 +1,10 @@
-"""BEATs classification model for supervised fine-tuning.
+"""The fine-tuning model: the encoder, an average over its patch outputs, and a
+linear classification layer.
 
-A pretrained BeatsEncoder (is_pretraining=False) followed by a masked-pooling linear
-head. The head submodule is named decoder.linear_out so the inference path's
-build_classifier (utils/checkpoint.py) loads a fine-tuned checkpoint unchanged.
-
-Handles multi-class (softmax + cross-entropy) and multi-label (sigmoid + BCE)
-classification and returns the (loss, stats, weight) contract the common
-openbeats.train loop drives. Per-batch accuracy is logged in stats; the authoritative
-validation metric (accuracy for multi-class, macro mAP for multi-label) is computed
-over the whole validation set via the epoch-buffer methods.
+The layer is named decoder.linear_out so the inference loader finds it in exported
+checkpoints. Multi-class uses softmax with cross-entropy and picks the best
+checkpoint by accuracy; multi-label uses a sigmoid per class with binary
+cross-entropy and picks by mean average precision (mAP).
 """
 
 from __future__ import annotations
@@ -24,15 +20,13 @@ from .encoder import make_pad_mask
 from .pretrain_model import MixupAugment
 
 def label_to_onehot(label, label_lengths, n_classes, classification_type):
-    """Convert padded label ids (pad = -1) to float targets.
-
-    multi-class: one id per row -> (B, n_classes) one-hot.
-    multi-label: a set of ids per row -> (B, n_classes) multi-hot.
+    """Turn padded label ids (padding is -1) into 0/1 target vectors of shape
+    (batch, n_classes): one 1 per row for multi-class, any number for multi-label.
     """
     if classification_type == "multi-class":
         assert int(label_lengths.max()) == 1, "multi-class expects one label per sample"
         return F.one_hot(label.squeeze(-1), n_classes).float()
-    # -1 pads map to a dummy column that is then dropped; sum the row's slots to multi-hot.
+    # Send padding to an extra column that is then dropped, and add up each row's labels.
     safe = label.masked_fill(label < 0, n_classes)
     onehot = F.one_hot(safe.view(-1), n_classes + 1)[:, :n_classes]
     onehot = onehot.view(label.size(0), -1, n_classes).sum(1)
@@ -42,7 +36,8 @@ def multiclass_accuracy(probs, onehot_targets) -> float:
     return float((probs.argmax(-1) == onehot_targets.argmax(-1)).float().mean())
 
 def macro_mean_average_precision(probs, multihot_targets) -> float:
-    """Mean over classes of average precision; classes with no positives are skipped."""
+    """Average precision for each class, averaged over classes. Classes with no
+    positive examples are skipped."""
     import numpy as np
 
     p = probs.detach().cpu().numpy()
@@ -62,7 +57,7 @@ def _average_precision(y_true, scores):
     return float((precision * y).sum() / n_pos)
 
 class _PoolHead(nn.Module):
-    """Masked pooling over patches + a linear classifier (decoder.linear_out)."""
+    """Average (or max) over the real, unpadded patches, then a linear layer."""
 
     def __init__(self, in_dim, n_classes, pooling="mean", dropout=0.0):
         super().__init__()
@@ -72,7 +67,7 @@ class _PoolHead(nn.Module):
         self.linear_out = nn.Linear(in_dim, n_classes)
 
     def forward(self, hs, hlens):
-        mask = make_pad_mask(hlens, maxlen=hs.size(1)).to(hs.device)  # (B, T), True = pad
+        mask = make_pad_mask(hlens, maxlen=hs.size(1)).to(hs.device)  # True where padded
         if self.pooling == "mean":
             keep = (~mask).unsqueeze(-1).to(hs.dtype)
             pooled = (hs * keep).sum(1) / keep.sum(1).clamp(min=1.0)
@@ -83,7 +78,7 @@ class _PoolHead(nn.Module):
         return self.linear_out(pooled)
 
 class BeatsClassificationModel(nn.Module):
-    """BeatsEncoder + masked-pool linear head for multi-class / multi-label cls."""
+    """The encoder plus the classification layer, for multi-class or multi-label tasks."""
 
     def __init__(
         self,
@@ -105,7 +100,7 @@ class BeatsClassificationModel(nn.Module):
         self.decoder = _PoolHead(encoder.output_size(), n_classes, pooling, head_dropout)
         self.n_classes = n_classes
         self.classification_type = classification_type
-        # best-checkpoint criterion (matches the compute_epoch_metrics key)
+        # The validation metric used to pick the best checkpoint.
         self.selection_metric = "acc" if classification_type == "multi-class" else "mAP"
         self.selection_mode = "max"
         if classification_type == "multi-class":
@@ -151,7 +146,8 @@ class BeatsClassificationModel(nn.Module):
         self._eval_preds, self._eval_targets = [], []
 
     def pop_epoch_buffers(self):
-        """Concatenated (preds, targets) collected during eval, then clear; (None, None) if empty."""
+        """Return the predictions and targets collected during validation, and clear them.
+        Returns (None, None) if nothing was collected."""
         if not self._eval_preds:
             return None, None
         preds = torch.cat(self._eval_preds).cpu()

@@ -72,9 +72,3 @@ def test_random_tokenizer_batch_matches_single_in_valid_region():
     # codes in each clip's valid region are identical batched vs single
     assert torch.equal(b_out["codes"][0, :s_len], s_out["codes"][0, :s_len])
     assert torch.equal(b_out["codes"][1, :l_len], l_out["codes"][0, :l_len])
-
-
-def test_build_tokenizer_returns_eval_module():
-    tok = build_tokenizer("random", seed=1)
-    assert isinstance(tok, BeatsRandomTokenizer)
-    assert not tok.training

@@ -2,7 +2,6 @@
 file and print (optionally save) patch embeddings + classification probs."""
 
 import argparse
-import logging
 
 def infer_main(argv=None):
     import numpy as np
@@ -22,8 +21,9 @@ def infer_main(argv=None):
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args(argv)
 
-    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
-                        format="%(levelname)s %(name)s: %(message)s")
+    from ..utils.logs import setup_logging
+
+    setup_logging(args.verbose)
 
     model = OpenBeats.from_pretrained(args.checkpoint, device=args.device,
                                       max_layer=args.max_layer, base=args.base)

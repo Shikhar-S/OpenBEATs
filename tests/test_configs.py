@@ -52,3 +52,15 @@ def test_build_model_from_base_config():
     # mixup / contrastive disabled by config
     assert model.mixup_augmentation is None
     assert model.contrastive_loss_weight == 0.0
+
+
+def test_tokenizer_configs_present_and_consistent():
+    ds = _load_json("ds_openbeats_base.json")
+    for size in ("base", "large"):
+        cfg = _load_yaml(f"tokenizer_{size}.yaml")
+        bc = cfg["encoder_conf"]["beats_config"]
+        assert bc["quant_n"] == bc["codebook_vocab_size"] == 1024
+        assert bc["decoder_embed_dim"] == bc["encoder_embed_dim"]
+        assert cfg["model_conf"]["waveform_input"] is True
+        assert "teacher_ckpt" in cfg["tokenizer_conf"]
+        assert ds["scheduler"]["params"]["total_num_steps"] == cfg["train_conf"]["max_steps"]

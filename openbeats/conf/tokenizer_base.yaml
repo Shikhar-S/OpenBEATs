@@ -1,0 +1,48 @@
+# Base tokenizer training (12 layers, 768 dims): the tokenizer learns to imitate a
+# trained encoder (the "teacher"), whose weights stay fixed. Use with
+# conf/ds_openbeats_base.json, which has the same optimizer settings as ESPnet's.
+# Set the teacher for each run with -O tokenizer_conf.teacher_ckpt=<encoder file>.
+# --train_data/--valid_data are the corpus's token datasets; only their audio is used.
+
+tokenizer_conf:
+  teacher_ckpt: null
+
+encoder_conf:
+  # Spectrogram normalization. Must match the values used to tokenize the dataset.
+  fbank_mean: 15.41663
+  fbank_std: 6.55582
+  beats_config:
+    encoder_layers: 12
+    encoder_embed_dim: 768
+    encoder_ffn_embed_dim: 3072
+    encoder_attention_heads: 12
+    decoder_embed_dim: 768       # must equal the teacher's output size
+    decoder_layers: 3            # layers in the small network that imitates the teacher
+    quant_n: 1024                # number of tokens
+    quant_dim: 256               # size of each token vector
+    embed_loss_beta: 10.0        # weight of the loss pulling outputs toward their token vectors
+    codebook_vocab_size: 1024    # number of distinct tokens in the token dataset
+    layer_wise_gradient_decay_ratio: 1.0
+    dropout: 0.1
+    encoder_layerdrop: 0.0
+    deep_norm: true
+    relative_position_embedding: true
+    num_buckets: 320
+    max_distance: 800
+    gru_rel_pos: true
+    use_flash_attn: false
+
+model_conf:
+  waveform_input: true           # the model computes spectrograms from raw audio
+
+data_conf:
+  batch_bins: 20000000           # audio samples (16 kHz) per batch per GPU; peaks at 83 GB on a GH200
+  num_workers: 4
+  seed: 0
+
+train_conf:
+  max_steps: 400000              # must equal total_num_steps in the DeepSpeed JSON
+  max_epochs: 1000
+  save_interval: 10000
+  valid_interval: 10000
+  log_interval: 100

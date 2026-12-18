@@ -1,15 +1,8 @@
-"""Stage A driver: corpus -> discrete codes -> Parquet shards.
+"""Stage A (openbeats-tokenize): turn each clip in a manifest into a sequence of
+tokens and save them as a token dataset (Parquet files).
 
-Console script openbeats-tokenize (tokenize_main) -- dump codes for a
-manifest of audio segments. (Dataset inspection lives in openbeats.utils.tokens.)
-
-The manifest may carry start/end per entry; only that span is read (at the
-file's native rate) and tokenized, so long recordings need no pre-cutting. fbank
-normalization stats come from the run config (encoder_conf.fbank_mean/std) and
-are recorded in the dataset metadata so training can assert they match.
-
-Heavy imports (torch, the tokenizer) are deferred into the functions so --help
-stays fast.
+Only the requested part of each audio file is read. The spectrogram normalization
+stats used are saved with the dataset, so training can check it uses the same ones.
 """
 
 from __future__ import annotations
@@ -18,20 +11,19 @@ import argparse
 import logging
 import os
 import shutil
-import sys
 
+from ..data.audio import FBANK_MEAN, FBANK_STD, fbank_stats
 from ..data.manifest import read_manifest
 
 logger = logging.getLogger("openbeats.tokenize")
 
-_RANDOM = (None, "random", "beats_random")
-DEFAULT_FBANK_MEAN = 15.41663
-DEFAULT_FBANK_STD = 6.55582
-
 class _AudioItems:
-    """Dataset of manifest entries -> (entry, decoded waveform). Decoding and
-    resampling run in DataLoader workers so they overlap the GPU forward; the
-    tokenizer's encode is cheap and was otherwise starved by serial audio I/O."""
+    """Loads the audio for each manifest entry.
+
+    This runs in DataLoader worker processes, so reading audio overlaps with the
+    tokenizer running on the GPU. A file that can't be read comes back with wav=None
+    and is skipped.
+    """
 
     def __init__(self, items, target_sr=16000):
         self.items = items
@@ -49,7 +41,7 @@ class _AudioItems:
                 it["audio"], target_sr=self.target_sr,
                 start=it.get("start"), end=it.get("end"),
             )
-        except Exception as e:  # noqa: BLE001 - skip unreadable files, keep going
+        except Exception as e:  # noqa: BLE001 - skip the file, keep going
             return {"item": it, "wav": None, "err": str(e)}
         return {"item": it, "wav": wav, "err": None}
 
@@ -67,9 +59,8 @@ def dump(
     num_workers=0,
     num_shards=1,
     shard_id=0,
-    tokenizer_config=None,
-    fbank_mean=DEFAULT_FBANK_MEAN,
-    fbank_std=DEFAULT_FBANK_STD,
+    fbank_mean=FBANK_MEAN,
+    fbank_std=FBANK_STD,
     finalize=True,
 ):
     import numpy as np
@@ -81,10 +72,10 @@ def dump(
         build_meta,
         write_dataset_json,
     )
-    from ..nets.tokenizer import build_tokenizer
+    from ..data.loader import worker_kwargs
+    from ..nets.tokenizer import _RANDOM_NAMES, build_tokenizer
 
     items = read_manifest(manifest)
-    # Disjoint round-robin slice so parallel workers balance long/short clips.
     items = items[shard_id::num_shards]
     logger.info(
         "shard %d/%d: %d segments -> %s", shard_id, num_shards, len(items), out_dir
@@ -94,11 +85,10 @@ def dump(
         tokenizer_spec,
         device=device,
         seed=seed,
-        tokenizer_config=tokenizer_config,
         fbank_mean=fbank_mean,
         fbank_std=fbank_std,
     )
-    is_random = tokenizer_spec in _RANDOM
+    is_random = tokenizer_spec in _RANDOM_NAMES
     codebook_size = int(tok.config.quant_n) if is_random else int(tok.quantize.num_tokens)
 
     meta = build_meta(
@@ -119,13 +109,7 @@ def dump(
         batch_size=batch_size,
         num_workers=num_workers,
         collate_fn=_identity,
-        # Workers decode+resample audio (torch CPU ops); the tokenizer is already on
-        # CUDA in this process, so fork-after-CUDA would deadlock -> spawn fresh procs.
-        **(
-            {"multiprocessing_context": "spawn", "persistent_workers": True}
-            if num_workers > 0
-            else {}
-        ),
+        **worker_kwargs(num_workers),
     )
 
     n_done = 0
@@ -168,20 +152,18 @@ def dump(
     return path
 
 def _resolve_fbank(config_path, cli_mean, cli_std):
-    """fbank stats: explicit CLI flag > run config's encoder_conf > package default."""
-    mean, std = DEFAULT_FBANK_MEAN, DEFAULT_FBANK_STD
+    """Pick the spectrogram normalization stats (mean, std).
+
+    A command-line flag wins, then the run config's encoder_conf, then the default.
+    """
+    enc = {}
     if config_path:
         import yaml
 
         with open(config_path) as f:
             enc = (yaml.safe_load(f) or {}).get("encoder_conf") or {}
-        mean = enc.get("fbank_mean", mean)
-        std = enc.get("fbank_std", std)
-    if cli_mean is not None:
-        mean = cli_mean
-    if cli_std is not None:
-        std = cli_std
-    return float(mean), float(std)
+    s = fbank_stats({"fbank_mean": cli_mean, "fbank_std": cli_std}, enc)
+    return s["fbank_mean"], s["fbank_std"]
 
 def tokenize_main(argv=None):
     p = argparse.ArgumentParser(
@@ -215,12 +197,9 @@ def tokenize_main(argv=None):
     )
     args = p.parse_args(argv)
 
-    logging.basicConfig(
-        level=os.environ.get("LOGLEVEL", "INFO").upper(),
-        format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-        datefmt="%H:%M:%S",
-        stream=sys.stdout,
-    )
+    from ..utils.logs import setup_logging
+
+    setup_logging()
     fbank_mean, fbank_std = _resolve_fbank(args.config, args.fbank_mean, args.fbank_std)
     logger.info("fbank stats: mean=%.5f std=%.5f", fbank_mean, fbank_std)
     dump(

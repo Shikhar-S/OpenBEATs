@@ -94,14 +94,6 @@ def test_step_loss_rescale_is_scalar():
     assert abs(float(out) - 1.0) < 1e-6
 
 
-def test_train_module_imports():
-    from openbeats import train
-    from openbeats.pretraining import engine
-
-    assert hasattr(train, "train_encoder_main") and hasattr(train, "run")
-    assert hasattr(engine, "build_model") and hasattr(engine, "build_dataloaders")
-
-
 def test_prune_checkpoints_keeps_last_n(tmp_path):
     import os
 

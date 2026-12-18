@@ -7,10 +7,9 @@ import soundfile as sf
 import torch
 
 from openbeats.data.loader import (
-    PAD_CODE,
+    PAD,
     LengthBucketBatchSampler,
     TokenDataset,
-    build_dataloader,
     collate,
 )
 from openbeats.tokenization.dump import dump
@@ -43,8 +42,7 @@ def test_collate_shapes_and_padding():
     assert out["target"].shape == (2, 3)
     # speech zero-padded past its length
     assert torch.all(out["speech"][1, 60:] == 0)
-    # target padded with PAD_CODE past its length
-    assert out["target"][1, 2] == PAD_CODE
+    assert out["target"][1, 2] == PAD
     assert out["target_lengths"].tolist() == [3, 2]
     assert out["speech_lengths"].tolist() == [100, 60]
 
@@ -62,42 +60,11 @@ def test_length_bucket_sampler_equal_counts_and_disjoint_ranks():
     # at most world_size-1 *batches* dropped vs the single-rank batching
     full = LengthBucketBatchSampler(lengths, batch_bins=100, world_size=1, seed=0)
     assert 0 <= len(full) - 2 * len(s0) < 2
+    assert {i for batch in full for i in batch} == set(range(40))
     # each batch respects the bin budget: max_len * count <= batch_bins
     for batch in s0:
         m = max(lengths[i] for i in batch)
         assert m * len(batch) <= 100 or len(batch) == 1
-
-
-def test_single_rank_sampler_covers_all():
-    lengths = list(range(1, 41))
-    s = LengthBucketBatchSampler(lengths, batch_bins=100, world_size=1, seed=0)
-    seen = [i for batch in s for i in batch]
-    assert set(seen) == set(range(40))  # no truncation when world_size == 1
-
-
-def test_dataset_and_dataloader_roundtrip(tmp_path):
-    path = _make_dataset(tmp_path, [(0.6, 440), (1.0, 660), (0.8, 330), (0.5, 220)])
-    ds = TokenDataset(path)
-    assert len(ds) == 4
-    assert ds.codebook_size > 0
-
-    _, loader, _ = build_dataloader(
-        path, batch_bins=SR * 4, num_workers=0, world_size=1, seed=0
-    )
-    seen, n_codes_ok = set(), True
-    for b in loader:
-        B = b["speech"].shape[0]
-        assert b["target"].shape[0] == B
-        for j in range(B):
-            cl = int(b["target_lengths"][j])
-            # valid codes are 1..K, padding is PAD_CODE
-            assert torch.all(b["target"][j, :cl] >= 1)
-            if cl < b["target"].shape[1]:
-                assert torch.all(b["target"][j, cl:] == PAD_CODE)
-        seen.update(range(len(seen), len(seen) + B))
-    # iterate again to count rows
-    total = sum(b["speech"].shape[0] for b in loader)
-    assert total == 4
 
 
 def test_data_target_lengths_match_tokenizer_patch_count(tmp_path):

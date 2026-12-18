@@ -1,9 +1,9 @@
-# OpenBEATs large encoder pretraining (24 layers / 1024-d). Pair with
-# conf/ds_openbeats_large.json. The optimizer / LR schedule / bf16 / grad clip all
-# live in the DeepSpeed JSON; this file is architecture + data + loop cadence.
+# Large encoder pretraining (24 layers, 1024 dims). Use with conf/ds_openbeats_large.json,
+# which holds the optimizer, learning-rate schedule, mixed precision and gradient
+# clipping. This file holds the model size, data and how often to log/save/validate.
 
 encoder_conf:
-  # fbank normalization stats (must match the corpus the tokenizer saw).
+  # Spectrogram normalization. Must match the values used to tokenize the dataset.
   fbank_mean: 15.41663
   fbank_std: 6.55582
   beats_config:
@@ -13,8 +13,8 @@ encoder_conf:
     encoder_attention_heads: 16
     decoder_embed_dim: 1024
     decoder_attention_heads: 16
-    decoder_layers: 3            # layers in the pretraining predictor
-    codebook_vocab_size: 1024    # must equal the token dataset's codebook_size
+    decoder_layers: 3            # layers in the small network that predicts the tokens
+    codebook_vocab_size: 1024    # number of distinct tokens; must match the token dataset
     mask_ratio: 0.75
     dropout: 0.1
     encoder_layerdrop: 0.0
@@ -26,20 +26,19 @@ encoder_conf:
     use_flash_attn: false
 
 model_conf:
-  ignore_id: -2                  # target-1 of the -1 pad; do not change
+  ignore_id: -2                  # loss ignores this value (padding); do not change
   label_smoothing: 0.1
-  waveform_input: true           # dataset stores audio paths; fbank recomputed
-  mixup_probability: 0.0         # vendored but disabled in v1
-  contrastive_loss_weight: 0.0   # vendored but disabled in v1
+  waveform_input: true           # the model computes spectrograms from raw audio
+  mixup_probability: 0.0         # off; kept from ESPnet but unused here
+  contrastive_loss_weight: 0.0   # off; kept from ESPnet but unused here
 
 data_conf:
-  batch_bins: 4000000            # ~raw 16 kHz samples per batch; tune to GPU memory
-  bin_by: samples
+  batch_bins: 4000000            # audio samples (16 kHz) per batch per GPU; raise to fill GPU memory
   num_workers: 4
   seed: 0
 
 train_conf:
-  max_steps: 800000              # keep in sync with the DeepSpeed scheduler
+  max_steps: 800000              # must equal total_num_steps in the DeepSpeed JSON
   max_epochs: 1000
   save_interval: 10000
   valid_interval: 10000

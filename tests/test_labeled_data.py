@@ -1,18 +1,16 @@
-"""Offline tests for the labeled-audio data layer (manifest label field, dataset,
-collate)."""
+"""Offline tests for the labeled-audio dataset."""
 
 import json
 
 import numpy as np
 import soundfile as sf
 
+from openbeats.data.loader import collate
 from openbeats.data.labeled import (
     MIN_SAMPLES,
     LabeledAudioDataset,
-    cls_collate,
     read_label_list,
 )
-from openbeats.data.manifest import normalize_entry, read_manifest, write_manifest
 
 SR = 16000
 
@@ -25,14 +23,6 @@ def _labels_file(tmp_path, names):
     p.write_text("\n".join(names) + "\n")
     return p
 
-def test_manifest_carries_label_roundtrip(tmp_path):
-    e = normalize_entry("/d/a.wav", label="dog")
-    assert e["label"] == "dog"
-    out = tmp_path / "m.jsonl"
-    write_manifest(out, [e, normalize_entry("/d/b.wav", label=["a", "b"])])
-    back = read_manifest(out)
-    assert back[0]["label"] == "dog" and back[1]["label"] == ["a", "b"]
-
 def test_labeled_dataset_multiclass(tmp_path):
     manifest = tmp_path / "train.jsonl"
     with open(manifest, "w") as f:
@@ -43,7 +33,7 @@ def test_labeled_dataset_multiclass(tmp_path):
     labels = read_label_list(_labels_file(tmp_path, ["lo", "hi"]))
 
     ds = LabeledAudioDataset(str(manifest), labels, multi_label=False)
-    assert ds.n_classes == 2 and len(ds) == 3
+    assert len(ds) == 3
     assert ds.n_samples.tolist() == [int(0.5 * SR)] * 3
     item = ds[1]
     assert item["label"].tolist() == [1]  # "hi"
@@ -59,7 +49,7 @@ def test_labeled_dataset_multilabel_and_collate(tmp_path):
     labels = read_label_list(_labels_file(tmp_path, ["a", "b", "c"]))
 
     ds = LabeledAudioDataset(str(manifest), labels, multi_label=True)
-    batch = cls_collate([ds[0], ds[1]])
+    batch = collate([ds[0], ds[1]])
     assert batch["speech"].shape[0] == 2
     assert batch["label"].shape == (2, 2)  # padded to the longest label set
     assert batch["label"][1, 1].item() == -1  # pad

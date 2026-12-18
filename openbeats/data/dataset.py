@@ -1,23 +1,10 @@
-"""The OpenBEATs token-dataset format: a directory of self-describing Parquet shards.
+"""The token dataset format: a folder of Parquet files (shard-*.parquet), one row per
+audio clip. The columns are listed in arrow_schema.
 
-A dataset is <dir>/shard-*.parquet (plus a manifest.jsonl + dataset.json
-mirror). Each row is one utterance (or a segment of a longer recording):
-
-    id         : string        utterance id
-    audio      : string        absolute audio path (waveform recomputed at train time)
-    start      : float64?      segment start in seconds (null => from file start)
-    end        : float64?      segment end in seconds   (null => to file end)
-    n_samples  : int64         span length at 16 kHz (for length-bucketing)
-    n_codes    : int32         number of patch codes (== patch count)
-    codes      : list<int16>   the code sequence, values 1..K (the dump applies the
-                               <unk>+1 shift; index 0 reserved)
-
-Dataset-level config (codebook size, frontend incl. fbank stats, tokenizer, code
-offset) is stored in every shard's Parquet key-value metadata, so each shard is
-self-describing; a top-level dataset.json mirrors it for eyeballing. This module
-has no torch dependency on purpose (pure pyarrow/numpy) so it stays light.
-
-start/end (v2) are nullable; a v1 dataset without them reads as whole-file.
+Tokens are stored as 1..K, leaving 0 unused, which is what the ESPnet model code
+expects. Settings for the whole dataset, such as the number of tokens and the
+spectrogram stats, are saved inside every Parquet file and copied to dataset.json
+for easy reading. This module does not import torch, to keep it light.
 """
 
 from __future__ import annotations
@@ -34,7 +21,7 @@ import pyarrow.parquet as pq
 
 FORMAT = "openbeats-tokens/v2"
 META_KEY = b"openbeats_meta"
-CODES_OFFSET = 1  # stored codes are 1..K; 0 reserved for <unk>
+CODES_OFFSET = 1  # tokens are saved as 1..K; 0 is unused
 
 DEFAULT_FRONTEND = {
     "sample_rate": 16000,
@@ -72,9 +59,7 @@ def build_meta(
     fbank_std: Optional[float] = None,
 ) -> dict:
     fe = dict(frontend or DEFAULT_FRONTEND)
-    # fbank normalization is part of the frontend contract: the tokenizer that
-    # produced the codes and the encoder that trains on them must use the same
-    # stats, so record them here and let training assert a match.
+    # Saved so that training can check it normalizes spectrograms the same way.
     if fbank_mean is not None:
         fe["fbank_mean"] = float(fbank_mean)
     if fbank_std is not None:
@@ -91,11 +76,9 @@ def build_meta(
 
 @dataclass
 class TokenDatasetWriter:
-    """Buffer rows and flush them to one shard-{shard_id:05d}.parquet.
+    """Collect rows in memory and write them to one Parquet file.
 
-    The writer is "dumb": it stores whatever code values it is handed. The dump
-    driver applies the codes_offset (+1) shift before calling :meth:add, so
-    on-disk values are 1..K.
+    The caller must already have shifted the tokens to 1..K.
     """
 
     out_dir: str
@@ -123,11 +106,8 @@ class TokenDatasetWriter:
         self._n_samples.append(int(n_samples))
         self._codes.append(codes)
 
-    def __len__(self) -> int:
-        return len(self._ids)
-
     def flush(self) -> Optional[str]:
-        """Write the buffered rows to a shard file; return its path (or None)."""
+        """Write the collected rows to a file and return its path (None if there were none)."""
         if not self._ids:
             return None
         schema = arrow_schema(self.meta, self._code_dtype)
@@ -164,7 +144,7 @@ def shard_paths(path: str) -> list:
     return sorted(glob.glob(os.path.join(path, "shard-*.parquet")))
 
 def load_meta(path: str) -> dict:
-    """Dataset metadata, from a shard's Parquet kv-metadata (fallback dataset.json)."""
+    """Read the dataset settings from a Parquet file, or from dataset.json if needed."""
     shards = shard_paths(path)
     if shards:
         kv = pq.read_schema(shards[0]).metadata or {}
@@ -177,7 +157,7 @@ def load_meta(path: str) -> dict:
     raise FileNotFoundError(f"No dataset metadata found under '{path}'.")
 
 def read_table(path: str, columns: Optional[list] = None) -> pa.Table:
-    """Read all shards (optionally projecting columns) into one Arrow table."""
+    """Read all Parquet files (optionally only some columns) into one table."""
     shards = shard_paths(path)
     if not shards:
         raise FileNotFoundError(f"No shards (shard-*.parquet) found under '{path}'.")
@@ -191,7 +171,8 @@ def iter_rows(path: str) -> Iterator[dict]:
             yield {k: d[k][i] for k in d}
 
 def validate(path: str, check_audio_exists: bool = False) -> dict:
-    """Sanity-check a dataset; returns a small stats dict, raises on a hard error."""
+    """Check a dataset for problems. Returns a few summary numbers and raises an error
+    if something is badly wrong."""
     meta = load_meta(path)
     K = meta["codebook_size"]
     offset = meta.get("codes_offset", CODES_OFFSET)

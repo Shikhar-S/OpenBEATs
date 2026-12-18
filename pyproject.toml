@@ -42,6 +42,7 @@ openbeats-download = "openbeats.utils.hub:download_main"
 openbeats-tokenize = "openbeats.tokenization.dump:tokenize_main"
 openbeats-tokens = "openbeats.utils.tokens:tokens_main"
 openbeats-train-encoder = "openbeats.train:train_encoder_main"
+openbeats-train-tokenizer = "openbeats.train:train_tokenizer_main"
 openbeats-finetune = "openbeats.train:finetune_main"
 openbeats-convert = "openbeats.utils.convert:main"
 openbeats-convert-cls = "openbeats.utils.convert:cls_main"
@@ -61,3 +62,6 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["openbeats"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

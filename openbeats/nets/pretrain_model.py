@@ -313,3 +313,103 @@ class BeatsPretrainModel(nn.Module):
             vocab_cov_pred=vocab_cov_pred,
         )
         return loss, stats_dict
+
+
+class BeatsTokenizerPretrainModel(nn.Module):
+
+    @typechecked
+    def __init__(
+        self,
+        encoder: AbsEncoder,
+        decoder: nn.Module,
+        teacher: AbsEncoder,
+        waveform_input: bool = False,
+    ):
+        super().__init__()
+        self.encoder = encoder  # BEATs tokenizer model
+        self.decoder = decoder  # BEATs tokenizer predictor
+        self.teacher = teacher  # BEATs audio encoder
+        self.waveform_input = waveform_input
+        self.teacher.eval()
+        assert (
+            not self.teacher.is_pretraining
+        ), "Teacher should not be in pretraining mode."
+        assert (
+            not self.encoder.is_pretraining
+        ), "Tokenizer should not be in encoder pretraining mode."
+        logger.info(
+            f"Initialized BeatsTokenizerPretrainModel with"
+            f"encoder={encoder}, decoder={decoder}, teacher={teacher}, "
+            f"waveform_input={waveform_input}"
+        )
+
+    @torch.no_grad()
+    def _extract_teacher_targets(
+        self, speech: torch.Tensor, speech_lengths: torch.Tensor
+    ):
+        self.teacher.eval()
+        audio_representation, output_lens, _ = self.teacher(
+            speech, speech_lengths, waveform_input=self.waveform_input
+        )
+        return audio_representation, output_lens
+
+    def collect_feats(self, speech: torch.Tensor, speech_lengths: torch.Tensor):
+        # for data-parallel
+        speech = speech[:, : speech_lengths.max()]
+        _, _, feats, feats_lengths = self.encoder.encode(speech)
+        return {"feats": feats, "feats_lengths": feats_lengths}
+
+    def _calc_beats_tokenizer_loss(
+        self,
+        output: torch.Tensor,
+        target: torch.Tensor,
+        lengths: torch.Tensor,
+        encoder_dict: dict,
+    ):
+        cos_sim = F.cosine_similarity(target, output, dim=-1)
+        pad_mask = make_pad_mask(lengths, traceable=False).to(
+            cos_sim.device
+        )  # can optimize
+        cos_sim[pad_mask] = 1.0
+        cos_loss = (1 - cos_sim).sum() / lengths.sum()
+        loss = cos_loss + encoder_dict["embed_loss"]
+        with torch.no_grad():
+            n_uniq_pred_msk = torch.unique(
+                encoder_dict["codes"][~pad_mask], return_counts=False
+            ).numel()
+            probs = (
+                self.encoder.quantize.cluster_size
+                / self.encoder.quantize.cluster_size.sum()
+            )
+            entropy = -torch.sum(probs * (probs + 1e-10).log()).item()
+            stats_dict = dict(
+                loss=loss.detach(),
+                embed_loss=encoder_dict["embed_loss"].detach(),
+                similarity_loss=cos_loss.detach(),
+                n_uniq_pred_msk=n_uniq_pred_msk * 1.0,
+                codebook_entropy=entropy,
+            )
+        return loss, stats_dict
+
+    def forward(self, speech: torch.Tensor, speech_lengths: torch.Tensor, **kwargs):
+        assert speech.shape[0] == speech_lengths.shape[0], (
+            speech.shape,
+            speech_lengths.shape,
+        )
+        batch_size = speech.shape[0]
+        # for data-parallel
+        speech = speech[:, : speech_lengths.max()]
+
+        targets, target_lengths = self._extract_teacher_targets(speech, speech_lengths)
+        ret_dict = self.encoder.encode(
+            speech, speech_lengths, waveform_input=self.waveform_input
+        )
+        assert (ret_dict["code_lengths"] == target_lengths).all(), "Mismatch in lengths"
+        tokenizer_features = self.decoder(
+            ret_dict["quantize_feature"], ret_dict["code_lengths"]
+        )
+        loss, stats = self._calc_beats_tokenizer_loss(
+            tokenizer_features, targets, target_lengths, ret_dict
+        )
+        loss, stats, weight = force_gatherable((loss, stats, batch_size), loss.device)
+        return loss, stats, weight

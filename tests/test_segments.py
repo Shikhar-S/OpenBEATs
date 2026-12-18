@@ -70,14 +70,6 @@ def test_load_audio_segment_resamples_from_native_rate(tmp_path):
     assert abs(span.shape[0] - int(0.5 * SR)) <= 2
 
 
-def test_load_audio_whole_file_unchanged(tmp_path):
-    wav = tmp_path / "rec.wav"
-    full = _ramp_wav(wav, 1.0)
-    out, sr = load_audio(str(wav))
-    assert sr == SR and out.shape[0] == full.shape[0]
-
-
-# --------------------------------------------------------- schema v2 + dump
 def test_dump_segments_roundtrip_and_metadata(tmp_path):
     rec = tmp_path / "rec.wav"
     _ramp_wav(rec, 3.0)

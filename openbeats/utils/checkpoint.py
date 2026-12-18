@@ -1,10 +1,10 @@
-"""The checkpoint loader that normalizes the two on-disk OpenBEATs formats into
-one spec.
+"""Loads OpenBEATs checkpoints, which come in two formats, into one common form.
 
-Checkpoint formats:
-  - SSL encoder (shikhar7ssu/OpenBEATs-*): self-contained {"cfg", "model"}.
-  - ESPnet fine-tune (espnet/OpenBEATS-*-<task>): bare .pth + config.yaml whose
-    architecture lives in a base SSL repo -> we fetch that base's config.yaml.
+- Pretrained encoders (shikhar7ssu/OpenBEATs-*) are a single file holding both the
+  settings ("cfg") and the weights ("model").
+- ESPnet fine-tunes (espnet/OpenBEATS-*-<task>) are a weights file plus a
+  config.yaml, but neither says how the encoder is built. Those settings are taken
+  from the pretrained encoder the fine-tune started from.
 """
 
 import logging
@@ -22,13 +22,14 @@ _CLASSIFIER_KEYS = ("classifier.weight", "head.weight", "output_layer.weight",
 
 @dataclass
 class Checkpoint:
-    cfg: dict          # beats_config (architecture)
-    weights: dict      # full model state_dict
-    labels: Optional[list] = None       # class names, if a classifier is present
-    multi_label: bool = False           # sigmoid vs softmax for the head
+    cfg: dict                           # encoder settings (beats_config)
+    weights: dict                       # all model weights
+    labels: Optional[list] = None       # class names, if there is a classifier
+    multi_label: bool = False           # True: sigmoid per class; False: softmax
 
 def encoder_state_dict(weights: dict) -> dict:
-    """BeatsEncoder weights; ESPnet models nest them under 'encoder.' -> strip it."""
+    """Return just the encoder weights. ESPnet prefixes their names with "encoder.",
+    which is removed."""
     if "patch_embedding.weight" in weights:
         return weights
     if "encoder.patch_embedding.weight" in weights:
@@ -36,7 +37,11 @@ def encoder_state_dict(weights: dict) -> dict:
     return weights
 
 def build_classifier(weights: dict, in_features: int):
-    """Linear head from the state_dict if present (input dim must match encoder)."""
+    """Build the classification layer from the weights, if there is one.
+
+    A layer only counts if its input size matches the encoder output, so other
+    layers (such as a pretraining predictor) aren't mistaken for a classifier.
+    """
     import torch
 
     for key in _CLASSIFIER_KEYS:
@@ -51,17 +56,19 @@ def build_classifier(weights: dict, in_features: int):
     return None
 
 def _derive_base_repo(name: str) -> Optional[str]:
-    """Map a fine-tune name/path to its base SSL repo on HF, or None."""
+    """Guess, from a fine-tune's name or path, which pretrained encoder repo it
+    started from. Returns None if the name doesn't say."""
     m = re.search(r"openbeats?-(base|large)-i([123])", name, re.I)
     if m:
         return f"shikhar7ssu/OpenBEATs-{m.group(1).capitalize()}-i{m.group(2)}"
-    m = re.search(r"ear_(base|large).*?beats_iter(\d+)", name, re.I)  # ESPnet path
+    m = re.search(r"ear_(base|large).*?beats_iter(\d+)", name, re.I)  # ESPnet exp folder name
     if m:
         return f"shikhar7ssu/OpenBEATs-{m.group(1).capitalize()}-i{int(m.group(2)) + 1}"
     return None
 
 def _base_beats_config(base_repo: str) -> dict:
-    """Fetch a base SSL repo's beats_config (config.yaml is ~13 KB)."""
+    """Download a pretrained encoder repo's settings. Only its small config.yaml is
+    fetched when possible."""
     import yaml
 
     config, _ = find_artifacts(download_checkpoint(base_repo, patterns=["*config.yaml"]))
@@ -69,13 +76,13 @@ def _base_beats_config(base_repo: str) -> dict:
         bc = (yaml.safe_load(open(config)).get("encoder_conf") or {}).get("beats_config")
         if bc:
             return bc
-    import torch  # fallback: read the bundled cfg from the (large) base checkpoint
+    import torch  # no config.yaml: read the settings from the (large) checkpoint itself
 
     _, ckpt = find_artifacts(download_checkpoint(base_repo))
     return torch.load(ckpt, map_location="cpu", weights_only=False)["cfg"]
 
 def load_checkpoint(checkpoint: str, base: Optional[str] = None) -> Checkpoint:
-    """Resolve and load any OpenBEATs checkpoint into a normalized Checkpoint."""
+    """Find and load any OpenBEATs checkpoint (HF repo id, folder or file) as a Checkpoint."""
     import torch
 
     config_path, ckpt_path = _resolve(checkpoint)
@@ -84,11 +91,12 @@ def load_checkpoint(checkpoint: str, base: Optional[str] = None) -> Checkpoint:
     obj = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     logger.info("Loaded %s", os.path.basename(ckpt_path))
 
-    if isinstance(obj, dict) and "cfg" in obj:  # self-contained SSL or fine-tune checkpoint
+    if isinstance(obj, dict) and "cfg" in obj:  # settings and weights in one file
         return Checkpoint(obj["cfg"], obj.get("model", obj), obj.get("token_list"),
                           obj.get("multi_label", False))
 
-    # Bare ESPnet .pth: architecture comes from the base SSL repo, labels from config.
+    # ESPnet fine-tune: encoder settings come from the pretrained encoder it started
+    # from, and class names from its config.yaml.
     if not config_path:
         raise FileNotFoundError("Bare ESPnet checkpoint needs its config.yaml.")
     import yaml
@@ -103,7 +111,8 @@ def load_checkpoint(checkpoint: str, base: Optional[str] = None) -> Checkpoint:
     return Checkpoint(_base_beats_config(base_repo), obj, y.get("token_list"), multi_label)
 
 def _resolve(checkpoint: str):
-    """(config_path, checkpoint_path) from a file, dir, or HF repo id."""
+    """Return (config path, checkpoint path) for a file, a folder or a HF repo id,
+    downloading the repo if needed."""
     if os.path.isfile(checkpoint):
         return None, checkpoint
     if os.path.isdir(checkpoint):

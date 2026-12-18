@@ -1,15 +1,9 @@
-"""JSONL manifest of audio segments — the corpus-agnostic data interface.
+"""The manifest: a JSONL file listing audio clips, one per line, such as
+{"id": "rec1_000", "audio": "/data/rec1.wav", "start": 0.0, "end": 10.0}.
 
-One JSON object per line:
-
-    {"id": "rec1_000", "audio": "/abs/rec1.wav", "start": 0.0, "end": 10.0}
-    {"id": "clipA",    "audio": "/abs/clipA.flac"}
-
-audio is required; start/end are optional seconds (omit => whole file —
-long recordings are windowed without pre-cutting). id is optional (defaults to
-the filename stem, plus a start-offset suffix when a span is given). Extra keys are
-ignored. Blank lines are skipped; a line that is a bare path (no leading {) is
-treated as a whole-file entry. The loader/tokenizer read only the requested span.
+Only "audio" is required. start and end are in seconds; leave them out to use the
+whole file. A line can also be just a file path. If id is missing it is made from the
+file name (plus the start time, when one is given).
 """
 
 from __future__ import annotations
@@ -22,11 +16,12 @@ def _stem(path: str) -> str:
     return os.path.splitext(os.path.basename(path))[0]
 
 def normalize_entry(audio, start=None, end=None, id=None, label=None) -> dict:
-    """Canonical manifest entry: abs audio path, float|None start/end,
-    str id (auto-derived from the stem + start offset when omitted).
+    """Build a manifest entry with an absolute audio path, start/end as floats or None,
+    and an id (made from the file name if not given).
 
-    label (optional) is a class name (multi-class) or list of names (multi-label);
-    it rides along for the classification data layer and is ignored by SSL."""
+    label is optional: a class name, or a list of names for multi-label. Only
+    fine-tuning uses it; pretraining ignores it.
+    """
     audio = os.path.abspath(os.path.expanduser(str(audio)))
     start = None if start is None else float(start)
     end = None if end is None else float(end)
@@ -57,11 +52,11 @@ def iter_manifest(path: str) -> Iterator[dict]:
                 yield entry
 
 def read_manifest(path: str) -> list:
-    """Parse a manifest into a list of normalized {id, audio, start, end} dicts."""
+    """Read a manifest into a list of entries, as normalize_entry builds them."""
     return list(iter_manifest(path))
 
 def write_manifest(path: str, entries) -> str:
-    """Write normalized entries as JSONL (omitting null start/end)."""
+    """Write entries to a manifest file, leaving out empty start/end fields."""
     with open(path, "w") as f:
         for e in entries:
             obj = {"id": e["id"], "audio": e["audio"]}

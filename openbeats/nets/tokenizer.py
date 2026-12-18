@@ -564,26 +564,10 @@ class BeatsRandomTokenizer(nn.Module):
         return {"codes": embed_ind, "code_lengths": embed_len}
 
 
-# --------------------------------------------------------------------------- glue
-# Everything below is NEW glue (factory + checkpoint resolution), not vendored.
+# Everything below is our own code, not copied from ESPnet: it builds the tokenizer
+# used by openbeats-tokenize.
 
 _RANDOM_NAMES = (None, "random", "beats_random")
-
-
-def _resolve_tokenizer_ckpt(spec: str) -> str:
-    """Return a local path to a `{"cfg","model"}` tokenizer checkpoint.
-
-    Accepts a local file, a local directory, or a Hugging Face repo id (downloaded
-    via the same machinery the inference path uses)."""
-    if os.path.isfile(spec):
-        return spec
-    from ..utils.hub import download_checkpoint, find_artifacts
-
-    snapshot = spec if os.path.isdir(spec) else download_checkpoint(spec)
-    _, ckpt = find_artifacts(snapshot)
-    if ckpt is None:
-        raise FileNotFoundError(f"No tokenizer checkpoint found from '{spec}'.")
-    return ckpt
 
 
 def build_tokenizer(
@@ -595,26 +579,25 @@ def build_tokenizer(
     fbank_mean: float = 15.41663,
     fbank_std: float = 6.55582,
 ) -> nn.Module:
-    """Construct a frozen tokenizer for stage-A dumping.
+    """Build a tokenizer in eval mode.
 
-    spec: ``None``/``"random"``/``"beats_random"`` -> seed-deterministic
-    ``BeatsRandomTokenizer`` (no checkpoint); otherwise a local checkpoint path,
-    local dir, or HF repo id loaded into a real ``BeatsTokenizer``. Returns the
-    module on ``device`` in eval mode.
+    spec "random" (or None) gives the random-projection tokenizer used for the first
+    iteration, which is the same for the same seed. Anything else is loaded as a
+    trained tokenizer from a file, a folder or a Hugging Face repo id.
     """
     if spec in _RANDOM_NAMES:
         cfg = dict(tokenizer_config or {})
         cfg.setdefault("seed", seed)
-        # The random-projection quantizer's projection/codebook are built from the
-        # ambient RNG during __init__ (before BeatsRandomTokenizer._initialize
-        # re-seeds for the patch embedding), so seed here too to make the *whole*
-        # tokenizer reproducible across constructions/runs.
+        # The random tokenizer draws its weights from torch's global random generator
+        # when it is created, so seed that too to make it reproducible.
         torch.manual_seed(cfg["seed"])
-        tok = BeatsRandomTokenizer(
-            cfg, fbank_mean=fbank_mean, fbank_std=fbank_std
-        )
+        tok = BeatsRandomTokenizer(cfg, fbank_mean=fbank_mean, fbank_std=fbank_std)
     else:
-        ckpt = _resolve_tokenizer_ckpt(spec)
+        from ..utils.checkpoint import _resolve
+
+        _, ckpt = _resolve(spec)
+        if ckpt is None:
+            raise FileNotFoundError(f"No tokenizer checkpoint found from '{spec}'.")
         tok = BeatsTokenizer(
             beats_tokenizer_ckpt_path=ckpt,
             tokenizer_config=tokenizer_config,

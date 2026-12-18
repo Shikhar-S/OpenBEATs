@@ -1,11 +1,8 @@
-"""Stage B data layer: read a Parquet token dataset and batch it for pretraining.
+"""Batching for every training and inference loader: the token dataset, a sampler that
+groups clips of similar length, and the function that pads a batch.
 
-The dataset stores codes already shifted to 1..K (the dump applied the <unk>+1
-shift), so this layer does no arithmetic on codes: it loads the
-waveform from the row's audio path, returns the code sequence as-is, and the
-collate pads codes with -1 (the verbatim model maps target-1 -> -2 ==
-ignore_id). A length-bucket batch sampler groups similar-length clips to bound
-padding; for distributed runs each rank takes a disjoint slice of the batches.
+Tokens are stored as 1..K and padding is -1. The ESPnet model subtracts 1 from the
+targets, which turns padding into -2, the value its loss ignores.
 """
 
 from __future__ import annotations
@@ -21,102 +18,84 @@ from .audio import load_audio
 
 logger = logging.getLogger("openbeats.data")
 
-PAD_CODE = -1  # model does target-1 -> -2 == ignore_id (CrossEntropyLoss ignore_index)
+PAD = -1
 
 class TokenDataset(Dataset):
-    """A Parquet token dataset as a torch Dataset of pretraining items.
+    """A token dataset, giving each clip's audio and its tokens.
 
-    Degenerate clips are filtered out: any row with n_codes == 0 (ultra-short
-    audio -> 0 patches -> masking nothing -> NaN loss) is always dropped, and
-    min_samples/max_samples (16 kHz sample counts) bound clip length — mirrors
-    ESPnet's min/max_wav_duration.
+    Clips too short to produce any tokens are skipped, since they would make the loss
+    NaN. min_samples and max_samples drop clips outside a length range, like ESPnet's
+    min/max_wav_duration.
     """
 
     def __init__(self, path: str, *, min_samples: int = 0, max_samples: int | None = None):
-        self.path = path
+        import pyarrow.compute as pc
+
         self.meta = schema.load_meta(path)
         table = schema.read_table(path)
-        n_samples = np.asarray(table["n_samples"].to_pylist(), dtype=np.int64)
-        n_codes = np.asarray(table["n_codes"].to_pylist(), dtype=np.int64)
-
+        n_samples = table["n_samples"].to_numpy()
+        n_codes = table["n_codes"].to_numpy()
         keep = (n_codes > 0) & (n_samples >= int(min_samples))
         if max_samples:
             keep &= n_samples <= int(max_samples)
         if not keep.all():
             import pyarrow as pa
 
-            kept = np.nonzero(keep)[0]
-            logger.info(
-                "TokenDataset: kept %d/%d clips (dropped %d zero-code/out-of-range)",
-                len(kept), len(keep), len(keep) - len(kept),
-            )
-            table = table.take(pa.array(kept))
-            n_samples, n_codes = n_samples[kept], n_codes[kept]
+            logger.info("TokenDataset: kept %d/%d clips", keep.sum(), len(keep))
+            table = table.filter(pa.array(keep))
 
-        cols = table.column_names
         self.ids = table["id"].to_pylist()
         self.audios = table["audio"].to_pylist()
-        # start/end are v2; a v1 dataset without them reads as whole-file (None).
-        self.starts = table["start"].to_pylist() if "start" in cols else [None] * len(self.ids)
-        self.ends = table["end"].to_pylist() if "end" in cols else [None] * len(self.ids)
-        self.n_samples = n_samples
-        self.n_codes = n_codes
-        # Materialize codes to plain numpy arrays. Keeping an arrow column here makes
-        # the dataset slow/deadlock-prone to pickle into spawn DataLoader workers
-        # (especially after a .take() filter); a list of small int arrays pickles
-        # trivially. Codes are tiny (~sum(n_codes) int16, a few MB).
-        self._codes = [np.asarray(c, dtype=np.int64) for c in table["codes"].to_pylist()]
+        self.starts = table["start"].to_pylist()
+        self.ends = table["end"].to_pylist()
+        self.n_samples = table["n_samples"].to_numpy()
+        self.n_codes = table["n_codes"].to_numpy()
+        # All tokens go in one flat array, with offsets marking where each clip starts.
+        # This is much faster to build and to copy to worker processes than a list of lists.
+        codes = table["codes"].combine_chunks()
+        self._codes = codes.flatten().to_numpy()
+        self._offsets = np.concatenate(
+            [[0], np.cumsum(pc.list_value_length(codes).to_numpy())]
+        )
 
     def __len__(self) -> int:
         return len(self.ids)
 
-    @property
-    def codebook_size(self) -> int:
-        return int(self.meta["codebook_size"])
-
     def __getitem__(self, i: int) -> dict:
         wav, _ = load_audio(self.audios[i], start=self.starts[i], end=self.ends[i])
-        codes = self._codes[i]
+        codes = self._codes[self._offsets[i] : self._offsets[i + 1]].astype(np.int64)
         return {
             "id": self.ids[i],
-            "speech": torch.from_numpy(np.ascontiguousarray(wav)),
+            "speech": torch.from_numpy(wav),
             "speech_lengths": int(wav.shape[0]),
             "target": torch.from_numpy(codes),
             "target_lengths": int(codes.shape[0]),
         }
 
 def collate(batch: list) -> dict:
-    """Pad speech with 0.0 and targets with PAD_CODE (-1); return model kwargs."""
-    B = len(batch)
-    tmax = max(b["speech_lengths"] for b in batch)
-    cmax = max(b["target_lengths"] for b in batch)
+    """Stack a list of items into one batch, padding to the longest item.
 
-    speech = torch.zeros(B, tmax, dtype=torch.float32)
-    target = torch.full((B, cmax), PAD_CODE, dtype=torch.long)
-    speech_lengths = torch.empty(B, dtype=torch.long)
-    target_lengths = torch.empty(B, dtype=torch.long)
-
-    for j, b in enumerate(batch):
-        sl, cl = b["speech_lengths"], b["target_lengths"]
-        speech[j, :sl] = b["speech"]
-        target[j, :cl] = b["target"]
-        speech_lengths[j] = sl
-        target_lengths[j] = cl
-
-    return {
-        "speech": speech,
-        "speech_lengths": speech_lengths,
-        "target": target,
-        "target_lengths": target_lengths,
-    }
+    Audio is padded with 0.0 and tokens or labels with -1. Every field X that comes
+    with an X_lengths field is padded; ids are kept as a list.
+    """
+    out = {"id": [b["id"] for b in batch]}
+    for key in batch[0]:
+        if key + "_lengths" not in batch[0]:
+            continue
+        lens = torch.tensor([b[key + "_lengths"] for b in batch])
+        x = torch.full((len(batch), int(lens.max())), 0.0 if key == "speech" else PAD,
+                       dtype=batch[0][key].dtype)
+        for j, b in enumerate(batch):
+            x[j, : lens[j]] = b[key]
+        out[key], out[key + "_lengths"] = x, lens
+    return out
 
 class LengthBucketBatchSampler(Sampler):
-    """Yield batches of indices grouped by length to ~batch_bins per batch.
+    """Groups clips of similar length into batches, to waste little on padding.
 
-    batch_bins is a budget on the summed length of a batch (bin_by selects
-    samples or codes). Clips are sorted by length, packed greedily into batches,
-    the batch order is shuffled (seed+epoch), and for distributed training each
-    rank takes batches[rank::world_size]. set_epoch reshuffles.
+    A batch is filled until (longest clip x number of clips) would exceed batch_bins.
+    Batches are built once; each epoch shuffles their order, and each GPU takes every
+    world_size-th batch.
     """
 
     def __init__(
@@ -129,55 +108,40 @@ class LengthBucketBatchSampler(Sampler):
         seed: int = 0,
         rank: int = 0,
         world_size: int = 1,
-        drop_last: bool = False,
     ):
-        self.lengths = np.asarray(lengths, dtype=np.int64)
-        self.batch_bins = int(batch_bins)
-        self.max_batch_size = max_batch_size
         self.shuffle = shuffle
         self.seed = seed
         self.rank = rank
         self.world_size = world_size
-        self.drop_last = drop_last
-        self.epoch = 0
-        self._batches = self._build_batches()
+        self._packed = self._pack(np.asarray(lengths, dtype=np.int64), int(batch_bins),
+                                  max_batch_size)
+        self.set_epoch(0)
 
-    def set_epoch(self, epoch: int) -> None:
-        self.epoch = epoch
-        if self.shuffle:
-            self._batches = self._build_batches()
-
-    def _build_batches(self) -> list:
-        order = np.argsort(self.lengths, kind="stable")
+    @staticmethod
+    def _pack(lengths, batch_bins, max_batch_size) -> list:
         batches, cur, cur_max = [], [], 0
-        for idx in order:
-            ln = int(self.lengths[idx])
+        for idx in np.argsort(lengths, kind="stable"):
+            ln = int(lengths[idx])
             new_max = max(cur_max, ln)
-            over_bins = cur and new_max * (len(cur) + 1) > self.batch_bins
-            over_cap = self.max_batch_size and len(cur) >= self.max_batch_size
+            over_bins = cur and new_max * (len(cur) + 1) > batch_bins
+            over_cap = max_batch_size and len(cur) >= max_batch_size
             if over_bins or over_cap:
                 batches.append(cur)
-                cur, cur_max = [], 0
-                new_max = ln
+                cur, new_max = [], ln
             cur.append(int(idx))
             cur_max = new_max
-        if cur and not (self.drop_last and len(batches) > 0):
+        if cur:
             batches.append(cur)
-
-        if self.shuffle:
-            rng = np.random.default_rng(self.seed + self.epoch)
-            rng.shuffle(batches)
-        # Every rank must run the SAME number of optimizer steps per epoch, or the
-        # per-step gradient all-reduce desyncs and NCCL deadlocks. All ranks build
-        # the identical batches list (same seed), so drop the remainder to a
-        # multiple of world_size, then take a disjoint, equal-sized slice. Up to
-        # world_size-1 batches are dropped per epoch (different ones each epoch
-        # because the order is reshuffled in set_epoch).
-        if self.world_size > 1:
-            usable = (len(batches) // self.world_size) * self.world_size
-            batches = batches[:usable]
-        batches = batches[self.rank :: self.world_size]
         return batches
+
+    def set_epoch(self, epoch: int) -> None:
+        batches = list(self._packed)
+        if self.shuffle:
+            np.random.default_rng(self.seed + epoch).shuffle(batches)
+        # Every GPU must run the same number of steps, or the ones that finish early
+        # leave the others waiting forever. So drop the batches that don't divide evenly.
+        usable = len(batches) // self.world_size * self.world_size
+        self._batches = batches[:usable][self.rank :: self.world_size]
 
     def __iter__(self):
         yield from self._batches
@@ -185,50 +149,22 @@ class LengthBucketBatchSampler(Sampler):
     def __len__(self) -> int:
         return len(self._batches)
 
-def build_dataloader(
-    path: str,
-    batch_bins: int,
-    *,
-    bin_by: str = "samples",
-    num_workers: int = 4,
-    shuffle: bool = True,
-    seed: int = 0,
-    rank: int = 0,
-    world_size: int = 1,
-    max_batch_size: int | None = None,
-    drop_last: bool = False,
-    min_samples: int = 0,
-    max_samples: int | None = None,
-):
-    """Build (dataset, dataloader, sampler) for a token dataset."""
-    dataset = TokenDataset(path, min_samples=min_samples, max_samples=max_samples)
-    lengths = dataset.n_samples if bin_by == "samples" else dataset.n_codes
-    sampler = LengthBucketBatchSampler(
-        lengths,
-        batch_bins,
-        max_batch_size=max_batch_size,
-        shuffle=shuffle,
-        seed=seed,
-        rank=rank,
-        world_size=world_size,
-        drop_last=drop_last,
-    )
+def worker_kwargs(num_workers: int) -> dict:
+    # Start workers fresh ("spawn") instead of copying this process ("fork"): a copy
+    # made after CUDA has started can hang when workers use torch.
+    return {"multiprocessing_context": "spawn", "persistent_workers": True} if num_workers else {}
+
+def make_loader(dataset, lengths, batch_bins: int, *, num_workers: int = 4, **sampler_kw):
+    """Return (dataset, DataLoader, sampler), batching clips of similar length together."""
+    sampler = LengthBucketBatchSampler(lengths, batch_bins, **sampler_kw)
     loader = torch.utils.data.DataLoader(
-        dataset,
-        batch_sampler=sampler,
-        collate_fn=collate,
-        num_workers=num_workers,
-        # Workers run torchaudio resample (torch CPU/OpenMP ops) when audio isn't
-        # already 16 kHz. Forking after the parent has initialized CUDA (DeepSpeed)
-        # deadlocks on the inherited threadpool state, so spawn fresh worker procs
-        # instead; persistent_workers amortizes the spawn over epochs. pin_memory is
-        # off: pinned-memory + spawn is a known startup-hang source and the win is
-        # marginal next to audio I/O.
-        **(
-            {"multiprocessing_context": "spawn", "persistent_workers": True,
-             "pin_memory": False}
-            if num_workers > 0
-            else {}
-        ),
+        dataset, batch_sampler=sampler, collate_fn=collate, num_workers=num_workers,
+        **worker_kwargs(num_workers),
     )
     return dataset, loader, sampler
+
+def build_dataloader(path: str, batch_bins: int, *, num_workers: int = 4, min_samples: int = 0,
+                     max_samples: int | None = None, **sampler_kw):
+    """Return (dataset, loader, sampler) for a token dataset folder."""
+    ds = TokenDataset(path, min_samples=min_samples, max_samples=max_samples)
+    return make_loader(ds, ds.n_samples, batch_bins, num_workers=num_workers, **sampler_kw)
